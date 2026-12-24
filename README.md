@@ -195,6 +195,25 @@ tools/edge-python tools/edge-apply --yaml agent.yaml --home ~/edge
 | `agent.yaml` | Phenotype (written at end of onboarding) |
 | `skills/`, `blog/`, `memory/` | Install tree |
 
+### Optional wiki synthesis route
+
+The wiki builds its index and uncurated fact lists directly from Neo4j. Only clusters
+with active, curated members need a text model. To use a signed-in Codex CLI for both
+thread summaries and dictionary entries, add `render` under the existing `routers`
+section in your install's `agent.yaml`.
+
+```yaml
+routers:
+  render:
+    provider: codex
+```
+
+Codex uses its CLI model by default. Set `model` on the route to select one explicitly.
+The wiki sends synthesis prompts to the selected provider and keeps `chat` independent.
+If that provider fails, rendering reports the error without switching providers.
+Omitting `render` or setting only `render.model` preserves the original OpenAI API path
+for synthesis. This setting applies only to the wiki.
+
 ---
 
 ## Documentation

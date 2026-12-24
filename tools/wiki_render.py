@@ -3,12 +3,11 @@
 The wiki is a re-rendered projection of the graph, never edited. Two lenses over the SAME graph:
   threads      — cluster pages, each a 2-paragraph synthesis (default)
   dictionary   — terse definitional anchors grouped by section (aicodingdictionary style)
-Reads the `render` router from agent.yaml (the cheap synthesis model) and the `Idiom` standing
-page, queries current-valid facts / non-archived entities / grill-curated clusters. Re-run on
-any graph change — change the lens, not the source.
+Only curated clusters need synthesis. Resolve routers.render from the install's agent.yaml
+when there is prose to write. Structural pages require only the graph.
 
 Usage:  python wiki_render.py <group_id> [out_dir] [threads|dictionary]
-Env:    OPENAI_API_KEY (or ~/.edge-sandbox-kit/openai.env), EDGE_NEO4J_URI/USER/PASSWORD
+Env:    EDGE_NEO4J_URI/USER/PASSWORD. Legacy OpenAI synthesis uses OPENAI_API_KEY.
 """
 import html
 import json
@@ -20,6 +19,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import _identity
+import _llm
+import llm_routes
+
 NEO4J = _identity.neo4j_conn()
 
 
@@ -35,11 +37,25 @@ def _load_key():
                     return
 
 
-def render_model():
-    """The `render` router model from agent.yaml (ADR-0005); falls back to a known mini id."""
-    m = re.search(r"render:.*?\n(?:.*\n)*?\s*model:\s*(\S+)",
-                  _identity.identity_path("agent.yaml").read_text())
-    return m.group(1) if m else "gpt-6-luna"
+def _synthesis_route(max_tokens):
+    """Resolve the install's explicit render route without inheriting chat credentials."""
+    home = _identity.identity_path("agent.yaml").parent
+    routers = llm_routes._load_routers(home)
+    spec = routers.get("render", {})
+    if not isinstance(spec, dict):
+        raise ValueError("routers.render must be a mapping")
+    if spec.get("provider"):
+        complete = llm_routes.completer_for("render", repo=home, max_tokens=max_tokens)
+        return complete, spec.get("model") or spec["provider"]
+    if "render" in routers and set(spec) != {"model"}:
+        raise ValueError("Missing provider in routers.render")
+
+    # Preserve the original API path for absent and model-only render routes.
+    from openai import OpenAI
+    _load_key()
+    client = OpenAI()
+    model = spec.get("model") or "gpt-6-luna"
+    return lambda prompt: _llm.complete(client, model, prompt, max_tokens), model
 
 
 def idiom():
@@ -87,15 +103,18 @@ def _clusters(q, group):
                  "AND coalesce(e.archived,false)=false "
                  "RETURN coalesce(e.curated_name,e.name) AS d, e.name AS n, e.merged_into AS m, "
                  "(e.grilled_at IS NOT NULL) AS g", g=group, l=label)
-        out.append((label, [e for e in ents if not e.get("m")]))
+        active = [e for e in ents if not e.get("m")]
+        if active:
+            out.append((label, active))
     return out
 
 
-def _facts(q, name, limit=5):
+def _facts(q, group, name, limit=5):
     """Current-valid facts for an entity, deduped in order. Contested facts are **shown flagged**,
     not withheld (ADR-0008/#12): the non-curated tier carries ambiguity, the grill resolves it."""
-    rows = q("MATCH (x:Entity {name:$n})-[r:RELATES_TO]-() WHERE r.invalid_at IS NULL "
-             "RETURN r.fact AS f, coalesce(r.contested,false) AS c LIMIT $k", n=name, k=limit)
+    rows = q("MATCH (x:Entity {group_id:$g, name:$n})-[r:RELATES_TO]-(y:Entity {group_id:$g}) "
+             "WHERE r.invalid_at IS NULL "
+             "RETURN r.fact AS f, coalesce(r.contested,false) AS c LIMIT $k", g=group, n=name, k=limit)
     out = []
     for r in rows:
         f = r.get("f")
@@ -167,22 +186,25 @@ def _doc(title, css, body):
             f'<title>{html.escape(title)}</title><style>{css}</style></head><body>{body}</body></html>')
 
 
-def render_threads(q, group, out, oai, model, idi, voc):
+def render_threads(q, group, out):
     out.mkdir(parents=True, exist_ok=True)
     ident = identity_name()                          # the host's own identity (agent.yaml, #21)
     links = []
     grilled_all = total_all = 0
-    for label, ents in _clusters(q, group):
+    clusters = _clusters(q, group)
+    model = "no synthesis"
+    if clusters:
+        complete, model = _synthesis_route(600)
+        idi, voc = idiom(), project_vocab()
+    for label, ents in clusters:
         shown = sorted({e["d"] for e in ents})
-        facts = [f for e in ents[:10] for f in _facts(q, e["n"])]
+        facts = [f for e in ents[:10] for f in _facts(q, group, e["n"])]
         grilled = sum(1 for e in ents if e.get("g"))
         grilled_all, total_all = grilled_all + grilled, total_all + len(ents)
         tag = cluster_tag(grilled, len(ents))
-        r = oai.chat.completions.create(model=model, messages=[{"role": "user", "content":
-            synthesis_prompt(label, facts, idi, voc, ident)}], max_completion_tokens=600)
-        synth = r.choices[0].message.content or ""
+        synth = complete(synthesis_prompt(label, facts, idi, voc, ident))
         body = (f'<h1>{html.escape(label)} <span class=tag>{html.escape(tag)}</span></h1>'
-                f'<p class=meta>knowledge cluster · {len(shown)} entities · {model} (ADR-0005)</p>'
+                f'<p class=meta>knowledge cluster · {len(shown)} entities · {html.escape(model)} (ADR-0005)</p>'
                 f'<div>{html.escape(synth)}</div><h3>entities</h3>'
                 + "".join(f"<p>• {html.escape(d)}</p>" for d in shown) + '<p><a href="index.html">← index</a></p>')
         fn = f"cluster-{re.sub(r'[^a-z]', '', label.lower())}.html"
@@ -196,7 +218,7 @@ def render_threads(q, group, out, oai, model, idi, voc):
             seen.setdefault(e["d"], e["n"])
         items = "".join(
             "<p>• " + html.escape(d)
-            + "".join(f"<br><span class=meta>{html.escape(f)}</span>" for f in _facts(q, n, 3))
+            + "".join(f"<br><span class=meta>{html.escape(f)}</span>" for f in _facts(q, group, n, 3))
             + "</p>" for d, n in list(seen.items())[:40])
         body = (f'<h1>Non-curated <span class=tag>hypothesis</span></h1>'
                 f'<p class=meta>{len(seen)} entities awaiting the grill · the eager-extraction tier, '
@@ -205,31 +227,36 @@ def render_threads(q, group, out, oai, model, idi, voc):
         (out / "cluster-noncurated.html").write_text(_doc("Non-curated (hypothesis)", THREAD_CSS, body))
         links.append(("Non-curated (hypothesis)", "cluster-noncurated.html", len(seen)))
     idx = (f'<h1>{html.escape(ident)} wiki <span class=tag>{html.escape(cluster_tag(grilled_all, total_all))}</span></h1>'
-           f'<p class=meta>{len(links)} clusters · {model} · framed in the Idiom · ADR-0005 projection</p>'
+           f'<p class=meta>{len(links)} clusters · {html.escape(model)} · ADR-0005 projection</p>'
            + "".join(f'<p>• <a href="{f}">{html.escape(t)}</a> <span class=meta>({n})</span></p>' for t, f, n in links))
     (out / "index.html").write_text(_doc(f"{ident} wiki", THREAD_CSS, idx))
     print(f"threads: {len(links)} clusters with {model} → {out/'index.html'}")
 
 
-def render_dictionary(q, group, out, oai, model, idi, voc):
+def render_dictionary(q, group, out):
     out.mkdir(parents=True, exist_ok=True)
     ident = identity_name()                          # the host's own identity (agent.yaml, #21)
     body = [f'<div class=wrap><header><h1>{html.escape(ident)} dictionary</h1>',
             '<p>The vocabulary of the edge, in plain English.</p>',
             '<p class=sub>a rendered projection of the wiki graph — grown from sessions, curated by the grill (ADR-0005)</p></header>']
     nsec = 0
-    for label, ents in _clusters(q, group):
+    clusters = _clusters(q, group)
+    model = "no synthesis"
+    if clusters:
+        complete, model = _synthesis_route(700)
+        idi, voc = idiom(), project_vocab()
+    for label, ents in clusters:
         seen = {}
         for e in ents:
             seen.setdefault(e["d"], e["n"])
-        tf = "\n".join(f"- {t}: {' | '.join(_facts(q, n, 4))}" for t, n in seen.items())
-        r = oai.chat.completions.create(model=model, messages=[{"role": "user", "content":
+        tf = "\n".join(f"- {t}: {' | '.join(_facts(q, group, n, 4))}" for t, n in seen.items())
+        response = complete(
             f"{ENGLISH_IDIOM_RULE}\nThe mentee idiom (do not redefine):\n{idi}\n\n"
             f"The projects' vocabulary (CONTEXT.md glossaries) — use these terms:\n{voc}\n\n"
             f"For the '{label}' section of a {ident} dictionary, write ONE plain-English line defining "
             f"each term (glossary style — concise, definitional, no examples). Terms and facts:\n{tf}\n"
-            f"Reply ONLY a JSON object {{term: one-line definition}}."}], max_completion_tokens=700)
-        mm = re.search(r"\{.*\}", r.choices[0].message.content or "{}", re.S)
+            f"Reply ONLY a JSON object {{term: one-line definition}}.")
+        mm = re.search(r"\{.*\}", response or "{}", re.S)
         try:
             defs = json.loads(mm.group(0)) if mm else {}
         except Exception:
@@ -239,24 +266,28 @@ def render_dictionary(q, group, out, oai, model, idi, voc):
                         for t in sorted(seen))
         body.append(f'<section><h2>{html.escape(label)}</h2><dl>{terms}</dl></section>')
         nsec += 1
-    body.append(f'<footer>{html.escape(ident)} · {nsec} grill-curated sections · rendered by {model} · ADR-0005</footer></div>')
+    body.append(f'<footer>{html.escape(ident)} · {nsec} grill-curated sections · {html.escape(model)} · ADR-0005</footer></div>')
     (out / "dictionary.html").write_text(_doc(f"{ident} dictionary", DICT_CSS, "".join(body)))
     print(f"dictionary: {nsec} sections with {model} → {out/'dictionary.html'}")
 
 
 def main(group, out_dir, style):
-    _load_key()
-    from openai import OpenAI
     from neo4j import GraphDatabase
-    oai, model, idi, voc = OpenAI(), render_model(), idiom(), project_vocab()
     drv = GraphDatabase.driver(NEO4J[0], auth=(NEO4J[1], NEO4J[2]))
 
     def q(c, **kw):
         with drv.session() as s:
             return [r.data() for r in s.run(c, **kw)]
 
-    (render_dictionary if style == "dictionary" else render_threads)(q, group, Path(out_dir), oai, model, idi, voc)
-    drv.close()
+    try:
+        render = render_dictionary if style == "dictionary" else render_threads
+        render(q, group, Path(out_dir))
+    except _llm.LLMTransportError as exc:
+        # sweep logs the message. CLI stderr and API responses can contain private data.
+        raise _llm.LLMTransportError("Wiki synthesis failed on the render route",
+                                     status=exc.status) from None
+    finally:
+        drv.close()
 
 
 if __name__ == "__main__":
