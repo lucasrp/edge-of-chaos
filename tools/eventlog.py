@@ -3546,6 +3546,48 @@ def _current_activity_overlay(events):
     return current
 
 
+# Legacy addresses have a free-text role. Recognize explicit labels conservatively:
+# "Git branch" names a ref, while "Branch protection checks" can describe a file.
+_NON_FILE_ROLE = re.compile(
+    r"(?:(?:git(?:hub)?|protected|private|public)\s+)?"
+    r"(?:branch(?:es)?|tags?|tag pattern|padr[aã]o de tags?|repo(?:sitory)?|reposit[oó]rio|vault|cofre)"
+    r"(?=$|[.:,]|\s+(?:for|of|de|da|do|protegid[ao]s?|principal|anterior|privado|p[úu]blico)\b)",
+    re.IGNORECASE,
+)
+
+
+def _address_is_file(address):
+    """Keep explicit non-file addresses navigable without guessing from file extensions."""
+    if address.get("sha256") or address.get("stat"):
+        return True
+    if address["path"].startswith(("refs/heads/", "refs/tags/", "refs/remotes/")):
+        return False
+    role = address.get("papel")
+    return not (isinstance(role, str) and _NON_FILE_ROLE.match(role.strip()))
+
+
+def _link_activity_address(item, raw, audit):
+    """Preserve the audit's provenance and stale history even for a deferred link."""
+    path = raw["path"].strip()
+    address = dict(raw, atividade=item["ulid"], path=path, stale=False,
+                   seq=audit.get("seq"), ts=audit.get("ts"),
+                   sessao=audit["payload"].get("sessao_id"))
+    for previous in item["enderecos"]:
+        if previous.get("path") != path:
+            continue
+        hash_changed = (isinstance(previous.get("sha256"), str)
+                        and isinstance(address.get("sha256"), str)
+                        and previous["sha256"] != address["sha256"])
+        stat_changed = (previous.get("stat") is not None
+                        and address.get("stat") is not None
+                        and previous["stat"] != address["stat"])
+        if hash_changed or stat_changed:
+            previous["stale"] = True
+    item["enderecos"].append(address)
+    if _address_is_file(address) and path not in item["files"]:
+        item["files"].append(path)
+
+
 def fold_atividades(events):
     """Pure, fail-dark activity fold; conversation-facing keys are full operation/num refs."""
     events = _current_activity_overlay(
@@ -3553,6 +3595,7 @@ def fold_atividades(events):
     activities = {}
     by_ulid = {}
     rationalizations = []
+    pending_addresses = {}
     for event in events:
         if not isinstance(event, dict):
             continue
@@ -3582,6 +3625,14 @@ def fold_atividades(events):
             }
             activities[full_ref] = item
             by_ulid[ulid] = item
+            # The writer appends the session audit before its derived opens. Only an
+            # exact owner from that same session and rationalization can claim a link.
+            rid = payload.get("rationalization_id")
+            if payload["tier"] == "llm_judged" and isinstance(rid, str):
+                key = (payload["origem_sessao"], rid)
+                for owner, address, audit in pending_addresses.get(key, ()):
+                    if owner in (ulid, full_ref):
+                        _link_activity_address(item, address, audit)
         elif event_type == "atividade.touched":
             item = by_ulid.get(payload.get("ref"))
             sessao = payload.get("sessao")
@@ -3714,29 +3765,16 @@ def fold_atividades(events):
                     if isinstance(activity_ref, dict):
                         op, num = activity_ref.get("operacao"), activity_ref.get("num")
                         activity_ref = f"{op}/{num}" if isinstance(op, str) and isinstance(num, str) else None
-                    item = (by_ulid.get(activity_ref) if isinstance(activity_ref, str) else None)
-                    if item is None and isinstance(activity_ref, str):
-                        item = activities.get(activity_ref)
-                    if item is None or not (isinstance(path, str) and path.strip()):
+                    if not (isinstance(activity_ref, str) and isinstance(path, str) and path.strip()):
                         continue
-                    address = dict(raw_address)
-                    address.update({"atividade": item["ulid"], "path": path.strip(),
-                                    "stale": False, "seq": event.get("seq"),
-                                    "ts": event.get("ts"), "sessao": session})
-                    for previous in item["enderecos"]:
-                        if previous.get("path") != address["path"]:
-                            continue
-                        hash_changed = (isinstance(previous.get("sha256"), str)
-                                        and isinstance(address.get("sha256"), str)
-                                        and previous["sha256"] != address["sha256"])
-                        stat_changed = (previous.get("stat") is not None
-                                        and address.get("stat") is not None
-                                        and previous["stat"] != address["stat"])
-                        if hash_changed or stat_changed:
-                            previous["stale"] = True
-                    item["enderecos"].append(address)
-                    if address["path"] not in item["files"]:
-                        item["files"].append(address["path"])
+                    item = by_ulid.get(activity_ref) or activities.get(activity_ref)
+                    if item is not None:
+                        _link_activity_address(item, raw_address, event)
+                    else:
+                        rid = payload.get("rationalization_id")
+                        if isinstance(session, str) and isinstance(rid, str) and rid.strip():
+                            pending_addresses.setdefault((session, rid), []).append(
+                                (activity_ref, raw_address, event))
     session_ts = {row["sessao"]: row["ts"] for row in rationalizations}
     for item in activities.values():
         touched_sessions = {touch["sessao"] for touch in item["toques"]}

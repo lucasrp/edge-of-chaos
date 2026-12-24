@@ -423,6 +423,124 @@ class AllOrNothingValidation(unittest.TestCase):
             )
 
 
+class ActivityAddressReplay(unittest.TestCase):
+    """A3 across the real writer and reader, including an owner opened after the audit."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "log.jsonl"
+
+    def _record(self, addresses, version="v1", opens=()):
+        output = _nothing_changed()
+        output["organizacional"]["enderecos"] = addresses
+        output["derived_events"] = [
+            {"type": "atividade.opened", "subject": "atividade:auto",
+             "payload": {"operacao": "edge", "files": files}}
+            for files in opens
+        ]
+        result = racionalizador.rationalize(
+            "session-a", [{"role": "human", "text": "Review the guide."}],
+            lambda _: json.dumps(output), log=self.log, racionalizador_version=version,
+        )
+        return result["emitted"]
+
+    def test_a3_replays_same_batch_addresses_without_rewriting_the_log(self):
+        audit, opened, touched = self._record([
+            {"atividade": "edge/atv-001", "path": "README.md", "papel": "guide",
+             "sha256": "a" * 64},
+            {"atividade": {"operacao": "edge", "num": "atv-001"},
+             "path": "LICENSE", "papel": "license"},
+            {"atividade": "edge/atv-001", "path": "main", "papel": "Git branch"},
+        ])
+        self.assertEqual([e["type"] for e in (audit, opened, touched)],
+                         ["sessao.racionalizada", "atividade.opened", "atividade.touched"])
+        before = self.log.read_bytes()
+        self.assertEqual(eventlog.atividades_at(seq=audit["seq"], log=self.log), {})
+        item = eventlog.atividades_at(log=self.log)["edge/atv-001"]
+        self.assertEqual(item["files"], ["README.md", "LICENSE"])
+        self.assertEqual(len(item["toques"]), 1)
+        self.assertEqual(len(item["enderecos"]), 3)
+        for address in item["enderecos"]:
+            self.assertEqual(address["atividade"], opened["payload"]["ulid"])
+            self.assertEqual(address["seq"], audit["seq"])
+            self.assertEqual(address["ts"], audit["ts"])
+            self.assertEqual(address["sessao"], "session-a")
+        self.assertEqual(eventlog.atividades_at(log=self.log)["edge/atv-001"], item)
+        self.assertEqual(self.log.read_bytes(), before)
+
+        eventlog.append("sessao.racionalizada", "sessao:session-b", {
+            "sessao_id": "session-b", "operacoes": ["edge"],
+            "organizacional": {"enderecos": [
+                {"atividade": item["ulid"], "path": "README.md", "papel": "update",
+                 "sha256": "b" * 64}]},
+        }, log=self.log)
+        updated = eventlog.atividades_at(log=self.log)["edge/atv-001"]
+        self.assertEqual(updated["files"], ["README.md", "LICENSE"])
+        self.assertEqual([a["stale"] for a in updated["enderecos"]], [True, False, False, False])
+
+    def test_multiple_owners_join_by_exact_ref_and_keep_explicit_touch_files(self):
+        events = self._record([
+            {"atividade": "edge/atv-002", "path": "second.md", "papel": "guide"},
+            {"atividade": "edge/atv-001", "path": "first.md", "papel": "guide"},
+        ], opens=(["first.md", "Makefile"], []))
+        # Exercise the alternate ULID form of the second address on replay.
+        addresses = events[0]["payload"]["organizacional"]["enderecos"]
+        addresses[1]["atividade"] = events[1]["payload"]["ulid"]
+        items = eventlog.fold_atividades(events)
+        first = items["edge/atv-001"]
+        self.assertEqual(first["files"], ["first.md", "Makefile"])
+        self.assertEqual([a["path"] for a in first["enderecos"]], ["first.md"])
+        self.assertEqual(items["edge/atv-002"]["files"], ["second.md"])
+
+    def test_replay_obeys_supersession_exclusion_and_historical_cursors(self):
+        self._record([{"atividade": "edge/atv-001", "path": "old.md", "papel": "guide"}])
+        self._record([{"atividade": "edge/atv-002", "path": "new.md", "papel": "guide"}],
+                     version="v2")
+        eventlog.append("sessao.excluded", "sessao:session-a", {"sessao_id": "session-a"},
+                        log=self.log)
+        self.assertEqual(eventlog.atividades_at(log=self.log), {})
+        previous, = eventlog.atividades_at(seq=3, log=self.log).values()
+        current, = eventlog.atividades_at(seq=6, log=self.log).values()
+        self.assertEqual(previous["files"], ["old.md"])
+        self.assertEqual(current["files"], ["new.md"])
+
+    def test_forward_reference_requires_the_same_rationalization_session_and_owner(self):
+        audit, opened, _ = self._record([
+            {"atividade": "edge/atv-001", "path": "guide.md", "papel": "guide"}])
+        for change in ({"rationalization_id": "unrelated"}, {"rationalization_id": None},
+                       {"origem_sessao": "another"}, {"operacao": "another"},
+                       {"num": "atv-002"}):
+            with self.subTest(change=change):
+                other = dict(opened, payload={**opened["payload"], **change})
+                item, = eventlog.fold_atividades([audit, other]).values()
+                self.assertEqual(item["enderecos"], [])
+                self.assertEqual(item["files"], [])
+
+    def test_keep_git_and_repository_addresses_out_of_files_even_for_existing_owners(self):
+        eventlog.open_atividade(operacao="edge", finalidade="Review", tier="asserted",
+                                author="operador", log=self.log)
+        addresses = [("main", "Git branch"), ("v*", "Tags"), ("org/project", "Repository"),
+                     ("release", "Branch protegida"), ("v1.2", "Tag de lançamento"),
+                     ("team/repo", "Repositório privado"), ("v2.*", "Padrão de tags protegidas"),
+                     ("other/lib", "GitHub repository"), ("Archive", "Cofre anterior"),
+                     ("refs/heads/fix", "target"), ("refs/tags/v3", "release"),
+                     ("docs/branches.md", "Guide to branches"), ("LICENSE", "License")]
+        self._record([{"atividade": "edge/atv-001", "path": path, "papel": role}
+                      for path, role in addresses])
+        item = eventlog.atividades_at(log=self.log)["edge/atv-001"]
+        self.assertEqual([a["path"] for a in item["enderecos"]], [p for p, _ in addresses])
+        self.assertEqual(item["files"], ["docs/branches.md", "LICENSE"])
+
+    def test_file_names_and_descriptions_can_contain_git_terms(self):
+        paths = [("main", "entry point"), ("config", "Repository configuration"),
+                 ("docs/tags.md", "Tag guide"), ("branch.py", "Branch protection checks")]
+        self._record([{"atividade": "edge/atv-001", "path": path, "papel": role}
+                      for path, role in paths])
+        item = eventlog.atividades_at(log=self.log)["edge/atv-001"]
+        self.assertEqual(item["files"], [path for path, _ in paths])
+
+
 class InputIdentityAndOverlay(unittest.TestCase):
     def test_new_attribution_supersedes_unpinned_activity_from_old_rationalization(self):
         with tempfile.TemporaryDirectory() as tmp:
