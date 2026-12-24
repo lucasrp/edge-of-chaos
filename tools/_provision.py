@@ -300,22 +300,42 @@ def _wait_neo4j_ready_local(password, _ready=None, _sleep=None):
 def provision_neo4j_local(home, env_dir, run=subprocess.run, _download=None, _ready=None,
                           _sleep=None, _password=None):
     """Provision Neo4j user-space (install_mode='local') — no docker, no root. Fetch the neo4j tarball
-    + a bundled JRE under <home>/runtime (idempotent — skip what's already extracted), write the
-    generated secret, set the initial password and start neo4j with JAVA_HOME pinned to the bundled
-    JRE. Waits until an authenticated bolt ping answers. Returns the secret path."""
+    + a bundled JRE under <home>/runtime. Initialize only an empty store. Reuse the saved
+    password on retries and wait for an authenticated Bolt ping. Returns the secret path."""
+    from _secrets import env_items
+
     home = Path(home)
     _download = _download or _fetch_and_extract
     nhome, jhome = neo4j_local_home(home), jre_local_home(home)
+    databases = nhome / "data" / "databases"
+    existing = databases.is_dir() and any(databases.iterdir())
+    secret_path = Path(env_dir) / "neo4j.env"
+    password = None
+    if secret_path.is_file():
+        password = next((v for k, v in env_items(secret_path) if k == "EDGE_NEO4J_PASSWORD"), None)
+        if not password or (_password is not None and _password != password):
+            raise RuntimeError(f"Missing or conflicting EDGE_NEO4J_PASSWORD in {secret_path}")
+    elif existing:
+        raise RuntimeError(f"Existing local Neo4j store in {databases}. Restore {secret_path} "
+                           "before provisioning again.")
+
     if not (jhome / "bin" / "java").exists():
         _download(jre_tarball_url(), jhome)
     if not (nhome / "bin" / "neo4j").exists():
         _download(neo4j_tarball_url(), nhome)
-    password = _password or generate_neo4j_password()
-    secret_path = write_neo4j_secret(env_dir, password)
     env = {**os.environ, "JAVA_HOME": str(jhome)}
-    _run(run, [str(nhome / "bin" / "neo4j-admin"), "dbms", "set-initial-password", password],
-         "neo4j set-initial-password", env=env)
-    _run(run, [str(nhome / "bin" / "neo4j"), "start"], "neo4j start", env=env)
+    neo4j = str(nhome / "bin" / "neo4j")
+    if not existing:
+        if password is None:
+            password = _password or generate_neo4j_password()
+            write_neo4j_secret(env_dir, password)
+        # _run includes argv in its errors. This command carries the password.
+        result = run([str(nhome / "bin" / "neo4j-admin"), "dbms", "set-initial-password",
+                      password], env=env, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f"neo4j set-initial-password failed (exit {result.returncode})")
+    if not existing or run([neo4j, "status"], env=env, capture_output=True).returncode:
+        _run(run, [neo4j, "start"], "neo4j start", env=env)
     # ponytail: `neo4j start` daemonizes but has no restart-on-logout; upgrade to a systemd --user
     # unit with linger (like the heartbeat timer) if a launch user's graph must survive logout/reboot.
     _wait_neo4j_ready_local(password, _ready=_ready, _sleep=_sleep)
