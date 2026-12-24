@@ -76,11 +76,13 @@ def render_text(s: str) -> str:
     s = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', s)
     s = re.sub(r'\*(.+?)\*', r'<em>\1</em>', s)
     s = re.sub(r'`(.+?)`', r'<code>\1</code>', s)
-    # Convert &mdash; &rarr; &larr; markers (already escaped by html.escape)
-    s = s.replace('--', '&mdash;')
-    s = s.replace('-&gt;', '&rarr;')
-    s = s.replace('&lt;-', '&larr;')
-    return s
+    # Format visible text, including link labels. Generated tags may contain
+    # literal "--" in asset slugs or escaped arrows in an href.
+    parts = re.split(r'(<[^>]+>)', s)
+    for i in range(0, len(parts), 2):
+        parts[i] = (parts[i].replace('--', '&mdash;')
+                    .replace('-&gt;', '&rarr;').replace('&lt;-', '&larr;'))
+    return ''.join(parts)
 
 
 def render_pre(s: str) -> str:

@@ -159,6 +159,33 @@ class RawHtmlIsSanitizedButSvgSurvives(unittest.TestCase):
         self.assertIn(">ok</text>", html)
 
 
+class LinkTypography(unittest.TestCase):
+    @staticmethod
+    def hrefs(markup):
+        links = []
+
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    links.append(dict(attrs)["href"])
+
+        Parser().feed(markup)
+        return links
+
+    def test_asset_slug_survives_dashes_in_the_label_and_body(self):
+        url = "/e/guide--demo.proto.b4b8cd921e70.html"
+        result = render.render_text(f"Before -- after: [open -- demo]({url})")
+        self.assertEqual(self.hrefs(result), [url])
+        self.assertIn("Before &mdash; after", result)
+        self.assertIn("open &mdash; demo</a>", result)
+
+    def test_arrows_and_ampersands_survive_in_multiple_links(self):
+        url = "https://example.test/a--b?q=a->b&next=c<-d"
+        result = render.render_text(f"a -> b <- c [first]({url}) [second](#a--b)")
+        self.assertEqual(self.hrefs(result), [url, "#a--b"])
+        self.assertIn("a &rarr; b &larr; c", result)
+
+
 class GeneratedHrefsAreSchemeSanitized(unittest.TestCase):
     """Re-review #high: render_text rewrites [text](url) into <a href="url"> and the
     bibliography emits <a href="url"> from a source-influenced `url` — both bypassed the
