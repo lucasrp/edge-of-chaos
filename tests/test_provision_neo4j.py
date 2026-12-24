@@ -182,6 +182,67 @@ class ProvisionNeo4jLocal(unittest.TestCase):
             self.assertTrue(any(c.rstrip().endswith(" start") for c in cmds), "must start neo4j")
 
 
+class ReapplyNeo4jLocal(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.secret = self.home / "secrets" / "neo4j.env"
+        self.secret.parent.mkdir()
+        self.store = _provision.neo4j_local_home(self.home) / "data/databases/system"
+        self.store.mkdir(parents=True)
+        self.run = _Recorder()
+        self.probes = []
+
+    def provision(self, **kw):
+        return _provision.provision_neo4j_local(
+            self.home, self.secret.parent, run=self.run, _download=lambda *_: None,
+            _ready=lambda password: self.probes.append(password) or True, **kw)
+
+    def test_reuses_secret_for_stopped_and_running_stores(self):
+        original = b'# local\nexport EDGE_NEO4J_PASSWORD="old=value"\n'
+        self.secret.write_bytes(original)
+        for status, commands in ((3, ["status", "start"]), (0, ["status"])):
+            with self.subTest(status=status):
+                self.run = _Recorder(rcs=[status])
+                self.assertEqual(self.provision(), self.secret)
+                self.assertEqual(self.secret.read_bytes(), original)
+                self.assertEqual([cmd[1] for cmd in self.run.calls], commands)
+        self.assertEqual(self.probes, ["old=value", "old=value"])
+
+    def test_store_without_secret_stops_before_generating_one(self):
+        with self.assertRaisesRegex(RuntimeError, "neo4j.env"):
+            self.provision()
+        self.assertFalse(self.secret.exists())
+        self.assertEqual(self.run.calls, [])
+
+    def test_unusable_secret_or_conflicting_override_cannot_rotate_password(self):
+        for contents in ("OTHER=x", "EDGE_NEO4J_PASSWORD=  ", "EDGE_NEO4J_PASSWORD=original"):
+            with self.subTest(contents=contents):
+                self.secret.write_text(contents)
+                with self.assertRaisesRegex(RuntimeError, "neo4j.env") as caught:
+                    self.provision(_password="replacement")
+                self.assertNotIn("original", str(caught.exception))
+                self.assertNotIn("replacement", str(caught.exception))
+                self.assertEqual(self.secret.read_text(), contents)
+                self.assertEqual(self.run.calls, [])
+
+    def test_interrupted_first_install_reuses_secret_to_initialize_empty_store(self):
+        self.store.rmdir()
+        self.secret.write_text("EDGE_NEO4J_PASSWORD=first-attempt\n")
+        self.provision()
+        self.assertEqual(self.run.calls[0][1:], ["dbms", "set-initial-password", "first-attempt"])
+        self.assertEqual(self.probes, ["first-attempt"])
+
+    def test_failed_initialization_does_not_print_the_saved_password(self):
+        self.store.rmdir()
+        self.run = _Recorder(rcs=[1])
+        with self.assertRaises(RuntimeError) as caught:
+            self.provision(_password="test-password")
+        self.assertNotIn("test-password", str(caught.exception))
+        self.assertEqual(self.probes, [])
+
+
 class EnsureNeo4jReadsMode(unittest.TestCase):
     """Neo4j does not decide the mode — it READS it. Docker absent → the install is 'local' → Neo4j
     is provisioned user-space, no raise. This seam proves Neo4j follows the edge-wide mode."""
