@@ -140,6 +140,36 @@ class BootstrapPersist(unittest.TestCase):
 
 
 class BootstrapCfg(unittest.TestCase):
+    def test_codex_author_can_use_claude_review_after_emit(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            onboarding.run_bootstrap(home=td, name="demo", backfill_days=1, primary="codex",
+                                     adversarials=["claude", "grok"], provision_skills=False)
+            path = onboarding.emit_phenotype(td, install_mode="local", probe=lambda _: None)
+            cfg = yaml.safe_load(path.read_text())
+        self.assertEqual(cfg["routers"]["chat"]["provider"], "codex")
+        self.assertEqual(cfg["routers"]["review"], {"provider": "claude", "model": "opus"})
+        self.assertEqual(cfg["adversarials"]["claude"]["route"], "review")
+        self.assertEqual(cfg["adversarials"]["claude"]["model"], "opus")
+        self.assertEqual(cfg["routers"]["review_grok"]["provider"], "grok")
+
+    def test_claude_and_codex_do_not_overwrite_each_others_routes(self):
+        for primary, reviewer in (("claude", "codex"), ("codex", "claude"), ("grok", "codex")):
+            for members in (["claude", "codex"], ["codex", "claude"]):
+                with self.subTest(primary=primary, members=members):
+                    cast = onboarding.resolve_adversarial_cast(members, primary=primary)
+                    routers = onboarding._routers_for_cfg(cast, primary, None)
+                    self.assertEqual(routers["review"]["provider"], reviewer)
+                    for name, spec in onboarding._adversarials_for_cfg(cast, primary).items():
+                        self.assertEqual(routers[spec["route"]],
+                                         {"provider": name, "model": spec["model"]})
+
+    def test_self_review_still_uses_the_author(self):
+        cast = onboarding.resolve_adversarial_cast([], primary="codex")
+        routers = onboarding._routers_for_cfg(cast, "codex", None)
+        self.assertEqual(routers["review"], routers["chat"])
+
     def test_cfg_carries_lentes_and_name(self):
         inv = {"files": [], "vars": [], "by_file": {}}
         cast = onboarding.resolve_adversarial_cast([], primary="claude")

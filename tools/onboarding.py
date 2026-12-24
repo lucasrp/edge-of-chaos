@@ -381,9 +381,14 @@ def _adversarials_for_cfg(cast: dict, primary: str) -> dict:
             out[m] = {
                 "route": "review",
                 "auth": "subscription",
-                "model": m,
+                "model": "opus" if m == "claude" else m,
                 "directive": "Refute-first. Strike what does not survive.",
             }
+    if "claude" in out and "codex" in out:
+        # The single advisory pass consumes "review". Prefer the other provider
+        # for a Codex author and keep the existing Codex reviewer otherwise.
+        secondary = "codex" if primary == "codex" else "claude"
+        out[secondary]["route"] = f"review_{secondary}"
     return out or _adversarials_for_cfg(
         {"mode": "self", "members": ["self"], "primary": primary}, primary
     )
@@ -407,13 +412,9 @@ def _routers_for_cfg(cast: dict, primary: str, embedding: Optional[dict]) -> dic
     if cast.get("mode") == "self" or "self" in (cast.get("members") or []):
         routers["review"] = dict(routers["chat"])
     else:
-        for m in cast.get("members") or []:
-            if m == "codex":
-                routers["review"] = {"provider": "codex", "model": "gpt-6-luna"}
-            elif m == "grok":
-                routers["review_grok"] = {"provider": "grok", "model": "grok-4.5"}
-            elif m == "hermes":
-                routers["review_hermes"] = {"provider": "hermes", "model": None}
+        for provider, spec in _adversarials_for_cfg(cast, primary).items():
+            if provider in ("claude", "codex", "grok", "hermes"):
+                routers[spec["route"]] = {"provider": provider, "model": spec["model"]}
     if embedding:
         routers["embedding"] = {
             "provider": embedding.get("provider", "openai"),
