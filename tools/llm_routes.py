@@ -108,7 +108,10 @@ def probe_route(route, repo=REPO):
         return {"ok": False, "status": None, "detail": f"rota desconhecida: {route!r}"}
     r = routers[route]
     try:
-        client = _llm.make_client(r, _secret_value(repo, r.get("secret_ref")))
+        if route == "rationalize":
+            client = _route_client(route, r, repo)
+        else:
+            client = _llm.make_client(r, _secret_value(repo, r.get("secret_ref")))
     except Exception as e:  # noqa: BLE001 — provider fora do registry etc.
         return {"ok": False, "status": None, "detail": str(e)[:140]}
     kind = "embedding" if route == EMBEDDING_ROUTE else "chat"
@@ -127,6 +130,9 @@ def set_provider(route, provider, repo=REPO, model=None):
     if route == EMBEDDING_ROUTE and provider in _llm.SUBSCRIPTION_PROVIDERS:
         raise ValueError("a rota embedding não roteia via assinatura (sem endpoint de "
                          "embedding) — precisa de chave de API ou modelo local")
+    if (route == "rationalize" and provider in _llm.SUBSCRIPTION_PROVIDERS
+            and _llm._SUBSCRIPTION_CLIENTS[provider].rationalize_exec is None):
+        raise ValueError(f"{provider} has no dedicated transcript adapter")
 
     path = Path(repo) / "agent.yaml"
     lines = path.read_text().splitlines(keepends=True)
@@ -160,14 +166,61 @@ def completer_for(route, repo=REPO, max_tokens=4000, exec_fn=None):
     if route not in routers:
         raise ValueError(f"rota desconhecida: {route!r}")
     r = routers[route]
-    if r.get("provider") in _llm.SUBSCRIPTION_PROVIDERS:
-        client = _llm._SUBSCRIPTION_CLIENTS[r["provider"]](exec_fn=exec_fn)
-    else:
-        key = _secret_value(repo, r.get("secret_ref"))
-        if not key:
-            raise _llm.LLMTransportError(
-                f"rota {route!r} ({r.get('provider')}): credencial ausente "
-                f"({r.get('secret_ref')})")
-        client = _llm.make_client(r, key)
+    client = _route_client(route, r, repo, exec_fn)
     model = r.get("model")
     return lambda prompt: _llm.complete(client, model, prompt, max_tokens=max_tokens)
+
+
+def _route_client(route, r, repo, exec_fn=None):
+    if r.get("provider") in _llm.SUBSCRIPTION_PROVIDERS:
+        cls = _llm._SUBSCRIPTION_CLIENTS[r["provider"]]
+        if route == "rationalize" and exec_fn is None:
+            exec_fn = cls.rationalize_exec
+            if exec_fn is None:
+                raise _llm.LLMTransportError(f"{cls.name} has no dedicated transcript adapter")
+        return cls(exec_fn=exec_fn)
+    ref = r.get("secret_ref")
+    if route == "rationalize" and (not isinstance(ref, str) or ":" not in ref):
+        raise _llm.LLMTransportError("routers.rationalize requires a file.env:KEY reference")
+    key = _secret_value(repo, ref)
+    if not key:
+        raise _llm.LLMTransportError(
+            f"rota {route!r} ({r.get('provider')}): credencial ausente ({ref})")
+    return _llm.make_client(r, key)
+
+
+def rationalization_route():
+    """Choose once per backlog run. Resolve credentials only when a prompt
+    fits the budget and pass each scene its remaining token allowance."""
+    repo = _id_state.identity_path("agent.yaml").parent
+    routers = _load_routers(repo)
+    if not isinstance(routers, dict):
+        raise _llm.LLMTransportError("Invalid routers configuration")
+    route = "rationalize" if "rationalize" in routers else "chat"
+    spec = routers.get(route)
+    if not isinstance(spec, dict):
+        raise _llm.LLMTransportError(f"Invalid routers.{route}")
+    model = spec.get("model")
+    include_threads = True
+    if route == "rationalize":
+        provider = spec.get("provider")
+        include_threads = spec.get("include_open_threads", False)
+        if (not isinstance(provider, str) or not provider.strip()
+                or not isinstance(include_threads, bool)
+                or (model is None and provider not in _llm.SUBSCRIPTION_PROVIDERS)
+                or (model is not None and (not isinstance(model, str) or not model.strip()))):
+            raise _llm.LLMTransportError("Invalid routers.rationalize configuration")
+
+    client = None
+
+    def factory(*, max_tokens):
+        nonlocal client
+        if client is None:
+            try:
+                client = _route_client(route, spec, repo)
+            except (TypeError, ValueError) as exc:
+                # Configuration errors must never count as invalid model output.
+                raise _llm.LLMTransportError(f"Invalid routers.{route}") from exc
+        return lambda prompt: _llm.complete(client, model, prompt, max_tokens=max_tokens)
+
+    return factory, include_threads

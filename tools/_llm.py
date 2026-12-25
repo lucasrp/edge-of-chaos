@@ -178,6 +178,9 @@ class SubscriptionClient:
 
     name = "assinatura"
     _default_exec = None
+    # Dedicated transcript processing must opt in. A general CLI can have
+    # tools enabled or load instructions from the operator's workspace.
+    rationalize_exec = None
 
     def __init__(self, exec_fn=None):
         self.exec_fn = exec_fn or type(self)._default_exec
@@ -193,6 +196,7 @@ class ClaudeClient(SubscriptionClient):
     """Provider `claude`: completions pela assinatura via `claude -p`, sem chave."""
     name = "claude"
     _default_exec = staticmethod(_claude_exec)
+    rationalize_exec = _default_exec  # already runs without tools, MCP or session persistence
 
 
 class GrokClient(SubscriptionClient):

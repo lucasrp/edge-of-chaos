@@ -185,6 +185,34 @@ tools/edge-python tools/edge-apply --yaml agent.yaml --home ~/edge
 
 ---
 
+## Optional conversation model
+
+The background worker (`sweep.py --rationalize-only`) uses `routers.chat` and the
+open activity context by default. To send pending conversations to a different
+provider, add a `rationalize` entry under the existing `routers` in your install's
+`agent.yaml`. For example, with the Claude subscription CLI installed and signed in,
+
+```yaml
+routers:
+  rationalize:
+    provider: claude
+    model: opus
+    include_open_threads: false
+```
+
+The selected provider receives eligible dialogue (including any private text in
+it), session metadata and scene summaries. Set `include_open_threads: true` to
+also send the operations and purposes of open activities for cross-session matching.
+Without them, the model may miss a connection to another activity. API routes use the
+usual `provider`, `model` and `secret_ref`. Subscription CLIs need an explicit
+transcript adapter.
+
+The worker chooses once per run. A broken explicit route leaves work pending and
+never retries through chat. Remove the entry to resume using chat on the next run.
+Changing routes does not replay completed sessions or change author and review routes.
+
+---
+
 ## Layout (install home)
 
 | Path | Role |
