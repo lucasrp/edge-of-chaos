@@ -15,6 +15,7 @@ House language for **public and operator docs** is **English (en-US)**.
 2. [specs/onboarding-first-run.md](specs/onboarding-first-run.md) — first-run contract  
 3. [../CONTRACT.md](../CONTRACT.md) — product contract  
 4. [adr/](adr/) — decisions  
+5. [Codex conversation adapter](codex-rationalization.md) — optional Linux worker setup
 
 ## Language policy (short)
 
