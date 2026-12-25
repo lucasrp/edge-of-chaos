@@ -666,6 +666,7 @@ def rationalize_pending_sessions(
     complete_fn,
     *,
     completer_factory=None,
+    include_open_threads=True,
     log=eventlog.LOG,
     codex_dir=None,
     rationalize_fn=None,
@@ -782,7 +783,7 @@ def rationalize_pending_sessions(
                     scene_turn_limit=scene_turn_limit,
                     # Recomputed per session so a front connects to threads opened earlier in
                     # THIS oldest-first sweep, not only threads open before it started (#584).
-                    open_threads=_open_threads(log),
+                    open_threads=_open_threads(log) if include_open_threads else [],
                 )
                 if not isinstance(result, dict):
                     raise TypeError("rationalize_fn must return a dict")
@@ -1355,14 +1356,15 @@ def run_rationalization_backlog(project_dir=None, *, log=eventlog.LOG, codex_dir
         racionalizador_version=version,
     )
     if pending:
+        include_threads = True
         if complete_fn is None and completer_factory is None:
-            def completer_factory(*, max_tokens):
-                import llm_routes
-                return llm_routes.completer_for("chat", max_tokens=max_tokens)
+            import llm_routes
+            completer_factory, include_threads = llm_routes.rationalization_route()
         result = rationalize_pending_sessions(
             project_dir,
             complete_fn,
             completer_factory=completer_factory,
+            include_open_threads=include_threads,
             log=log,
             codex_dir=codex_dir,
             rationalize_fn=rationalize_fn,

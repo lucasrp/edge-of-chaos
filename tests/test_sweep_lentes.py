@@ -710,6 +710,144 @@ class RationalizationCoordinator(unittest.TestCase):
             self.assertEqual(calls, ["big"])
 
 
+class RationalizationRoute(unittest.TestCase):
+    def setUp(self):
+        import _llm
+        import llm_routes
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.log = self.root / "events.jsonl"
+        self.config = self.root / "agent.yaml"
+        self.path = write_session(self.project, "library")
+        self.configure()
+        self.enterContext(mock.patch.dict(os.environ, EDGE_HOME=str(self.root)))
+        self.threads = self.enterContext(mock.patch.object(
+            sweep, "_open_threads", return_value=[{"operacao": "demo", "finalidade": "other"}]))
+        self.chat = self.enterContext(mock.patch.object(
+            _llm.ClaudeClient, "_default_exec", side_effect=self.reply))
+        self.dedicated = self.enterContext(mock.patch.object(
+            _llm.ClaudeClient, "rationalize_exec", side_effect=self.reply))
+        self.api = self.enterContext(mock.patch.object(llm_routes._llm, "make_client"))
+
+    def configure(self, **routes):
+        self.config.write_text(json.dumps({"routers": {
+            "chat": {"provider": "claude", "model": "author"}, **routes}}))
+
+    @staticmethod
+    def reply(prompt, model, max_tokens):
+        if json.loads(prompt)["stage"] == "scene":
+            return json.dumps({"summary": "Compared opening hours."})
+        return json.dumps({
+            "operacoes": ["library"],
+            "stitch": {"attribution": {
+                "human_purpose": "Plan library opening hours", "human_turn_indexes": [0],
+                "edge_execution": "Compared options", "shared_outcome": "No decision yet",
+                "activity_relevant": True,
+            }, "entidades": []},
+            "epistemico": {"presuncoes": []}, "organizacional": {"enderecos": []},
+            "derived_events": [],
+        })
+
+    def worker(self, **limits):
+        return sweep.run_rationalization_backlog(
+            self.project, log=self.log, codex_dir=False, graph_store=object(),
+            lentes_config={"backfill_days": None, **limits},
+            reconcile_fn=lambda _: None, project_fn=lambda *_: None, render_fn=lambda _: None)
+
+    def test_absence_preserves_chat_and_thread_context(self):
+        self.assertEqual(self.worker()["rationalized"], ["library"])
+        prompt, model, _ = self.chat.call_args.args
+        self.assertEqual(model, "author")
+        self.assertEqual(json.loads(prompt)["open_threads"], self.threads.return_value)
+        self.dedicated.assert_not_called()
+
+    def test_pins_route_across_scenes_then_reads_the_next_config(self):
+        self.configure(rationalize={"provider": "claude", "model": "reader"})
+
+        def switch(*args):
+            self.configure()
+            return self.reply(*args)
+
+        self.dedicated.side_effect = switch
+        self.assertEqual(self.worker(scene_turn_limit=5)["rationalized"], ["library"])
+        self.chat.assert_not_called()
+        self.threads.assert_not_called()
+        calls = self.dedicated.call_args_list
+        self.assertEqual([json.loads(c.args[0])["stage"] for c in calls],
+                         ["scene", "scene", "consolidate"])
+        self.assertNotIn("open_threads", json.loads(calls[-1].args[0]))
+        self.assertEqual([c.args[1] for c in calls], ["reader"] * 3)
+        self.assertGreater(calls[0].args[2], calls[-1].args[2])
+        self.assertEqual(self.worker()["attempted"], [])
+        write_session(self.project, "next")
+        self.assertEqual(self.worker()["rationalized"], ["next"])
+        self.chat.assert_called_once()
+
+    def test_api_route_can_opt_into_connections(self):
+        self.configure(rationalize={"provider": "openai", "model": "reader",
+                                   "secret_ref": "test.env:DEMO_KEY", "include_open_threads": True})
+        create = self.api.return_value.chat.completions.create
+        create.return_value.choices = [SimpleNamespace(
+            message=SimpleNamespace(content=self.reply('{"stage":"session"}', "reader", 1)))]
+        with mock.patch.dict(os.environ, DEMO_KEY="synthetic"):
+            self.assertEqual(self.worker()["rationalized"], ["library"])
+        self.assertEqual(self.api.call_args.args[1], "synthetic")
+        request = create.call_args.kwargs
+        self.assertEqual(request["model"], "reader")
+        self.assertEqual(json.loads(request["messages"][0]["content"])["open_threads"],
+                         self.threads.return_value)
+        self.chat.assert_not_called()
+
+    def test_bad_route_or_transport_never_falls_back_or_parks_input(self):
+        import _llm
+
+        self.dedicated.side_effect = _llm.LLMTransportError("offline")
+        for spec in (None, {}, "claude", {"provider": "claude", "model": []},
+                     {"provider": "claude", "include_open_threads": "false"},
+                     {"provider": "openai", "model": "reader"},
+                     {"provider": "openai", "model": "reader", "secret_ref": ["bad"]},
+                     {"provider": "claude"}):
+            with self.subTest(spec=spec), self.assertRaises(_llm.LLMTransportError):
+                self.configure(rationalize=spec)
+                self.worker()
+        self.chat.assert_not_called()
+        self.api.assert_not_called()
+        self.assertEqual(eventlog.read(log=self.log), [])
+        self.assertEqual(sweep.load_softfail_state(self.log), {})
+        self.configure()
+        self.assertEqual(self.worker()["rationalized"], ["library"])
+
+    def test_general_purpose_cli_cannot_be_used_as_a_transcript_adapter(self):
+        import _llm
+        import llm_routes
+
+        self.configure(rationalize={"provider": "grok"})
+        with mock.patch.object(_llm.GrokClient, "_default_exec") as general:
+            with self.assertRaises(_llm.LLMTransportError):
+                self.worker()
+            with self.assertRaises(_llm.LLMTransportError):
+                llm_routes.completer_for("rationalize", repo=self.root)
+            self.assertFalse(llm_routes.probe_route("rationalize", repo=self.root)["ok"])
+            with self.assertRaises(ValueError):
+                llm_routes.set_provider("rationalize", "grok", repo=self.root)
+            general.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_no_client_for_empty_queue_or_exhausted_budget(self):
+        self.configure(rationalize={"provider": "openai", "model": "reader",
+                                   "secret_ref": "test.env:DEMO_KEY"})
+        with mock.patch.dict(os.environ, DEMO_KEY="synthetic"):
+            self.assertEqual(self.worker(sweep_token_budget=1)["stopped_reason"], "budget_exhausted")
+            self.path.unlink()
+            self.assertEqual(self.worker()["attempted"], [])
+        self.api.assert_not_called()
+        self.chat.assert_not_called()
+
+
 class RunWiring(unittest.TestCase):
     def test_run_remains_mechanical_and_never_invokes_sleep_time_cognition(self):
         with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as state:
